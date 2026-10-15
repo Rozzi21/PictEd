@@ -882,6 +882,10 @@ class PhotoEditor(QMainWindow):
                 self.zoom_out()
 
     def update_display(self):
+        self._render_image_on_canvas(reset_selection=True)
+
+    def _render_image_on_canvas(self, reset_selection: bool):
+        """Render the source image onto the canvas without losing alpha data."""
         if self.pil_image is None:
             return
 
@@ -905,7 +909,8 @@ class PhotoEditor(QMainWindow):
 
         self.canvas.setPixmap(scaled_pixmap)
         self.canvas.setFixedSize(disp_w, disp_h)
-        self.canvas.reset_selection()
+        if reset_selection:
+            self.canvas.reset_selection()
 
     def _default_save_path(self, ext: str) -> str:
         """Default save location: same directory the image was opened from."""
@@ -1073,12 +1078,23 @@ class PhotoEditor(QMainWindow):
 
     def _handle_draw(self, start: QPoint, end: QPoint):
         pixmap = self.canvas.pixmap()
-        if not pixmap or pixmap.isNull():
+        if not self.pil_image or not pixmap or pixmap.isNull():
             return
 
-        scale = self.pil_image.width / pixmap.width()
-        p1 = (int(start.x() * scale), int(start.y() * scale))
-        p2 = (int(end.x() * scale), int(end.y() * scale))
+        image_width, image_height = self.pil_image.size
+        scale_x = image_width / pixmap.width()
+        scale_y = image_height / pixmap.height()
+
+        def image_point(point: QPoint):
+            x = round(point.x() * scale_x)
+            y = round(point.y() * scale_y)
+            return (
+                max(0, min(x, image_width - 1)),
+                max(0, min(y, image_height - 1)),
+            )
+
+        p1 = image_point(start)
+        p2 = image_point(end)
         width = max(1, int(self.brush_size))
 
         if self.tool == "eraser":
@@ -1089,33 +1105,28 @@ class PhotoEditor(QMainWindow):
             color = (*self.brush_color.getRgb()[:3], 255)
 
         draw = ImageDraw.Draw(self.pil_image)
+        radius = width / 2
         if p1 == p2:
-            r = width / 2
-            draw.ellipse((p1[0] - r, p1[1] - r, p1[0] + r, p1[1] + r), fill=color)
+            draw.ellipse(
+                (p1[0] - radius, p1[1] - radius, p1[0] + radius, p1[1] + radius),
+                fill=color,
+            )
         else:
             draw.line((p1, p2), fill=color, width=width, joint="curve")
+            for point in (p1, p2):
+                draw.ellipse(
+                    (
+                        point[0] - radius,
+                        point[1] - radius,
+                        point[0] + radius,
+                        point[1] + radius,
+                    ),
+                    fill=color,
+                )
 
-        self._paint_canvas_preview(start, end)
-
-    def _paint_canvas_preview(self, start: QPoint, end: QPoint):
-        pixmap = self.canvas.pixmap()
-        if not pixmap or pixmap.isNull():
-            return
-
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        width = max(1, int(round(self.brush_size * self.zoom_factor)))
-        pen = QPen(self.brush_color, width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-        if self.tool == "eraser":
-            painter.setCompositionMode(QPainter.CompositionMode_Clear)
-            pen.setColor(QColor(0, 0, 0, 0))
-        painter.setPen(pen)
-        if start == end:
-            painter.drawPoint(start)
-        else:
-            painter.drawLine(start, end)
-        painter.end()
-        self.canvas.setPixmap(pixmap)
+        # Rebuild preview from PIL instead of clearing an opaque QPixmap. This
+        # keeps on-screen pixels identical to the saved image, including alpha.
+        self._render_image_on_canvas(reset_selection=False)
 
     def on_draw_started(self, point: QPoint):
         if not self.pil_image:
