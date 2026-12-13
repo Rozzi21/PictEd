@@ -3,8 +3,11 @@ import sys
 import shutil
 import subprocess
 import tempfile
+import time
 import traceback
 from contextlib import contextmanager, suppress
+from math import sqrt
+from threading import Event
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QFileDialog, QLabel, QMessageBox, QScrollArea, QFrame,
@@ -14,7 +17,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import (
     QPixmap, QImage, QPainter, QPen, QColor, QWheelEvent, QAction
 )
-from PySide6.QtCore import Qt, QRect, QPoint, QThread, Signal, Slot
+from PySide6.QtCore import Qt, QRect, QPoint, QThread, QTimer, Signal, Slot
 from PIL import Image, ImageEnhance, ImageFilter, ImageDraw, ImageOps
 
 base_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
@@ -41,6 +44,14 @@ def atomic_output(file_path):
     finally:
         with suppress(FileNotFoundError):
             os.unlink(staged_path)
+
+
+def flatten_on_white(image):
+    if image.mode != "RGBA":
+        return image
+    background = Image.new("RGB", image.size, "white")
+    background.paste(image, mask=image.getchannel("A"))
+    return background
 
 
 STYLESHEET = """
@@ -504,6 +515,82 @@ class RemoveBgThread(QThread):
         except Exception:
             self.error_signal.emit(traceback.format_exc())
 
+
+class WebMExportCancelled(Exception):
+    pass
+
+
+class WebMExportThread(QThread):
+    TIMEOUT_SECONDS = 300
+    POLL_SECONDS = 0.1
+
+    def __init__(self, image, ffmpeg_path, destination, duration):
+        super().__init__()
+        self.image = image
+        self.ffmpeg_path = ffmpeg_path
+        self.destination = os.path.abspath(destination)
+        self.duration = duration
+        self.cancel_requested = Event()
+        self.cancelled = False
+        self.error = None
+        self.output_size = None
+
+    def _check_cancelled(self):
+        if self.cancel_requested.is_set():
+            raise WebMExportCancelled
+
+    def _encode(self, frame_path, staged_path):
+        cmd = [
+            self.ffmpeg_path, "-nostdin", "-loglevel", "error", "-y", "-loop", "1", "-i", frame_path,
+            "-t", str(self.duration), "-r", "30",
+            "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:white",
+            "-c:v", "libvpx-vp9", "-threads", "4", "-pix_fmt", "yuv420p",
+            "-b:v", "0", "-crf", "32", "-an", staged_path,
+        ]
+        deadline = time.monotonic() + self.TIMEOUT_SECONDS
+        with tempfile.TemporaryFile() as errors:
+            with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errors) as process:
+                try:
+                    while True:
+                        self._check_cancelled()
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError(f"FFmpeg exceeded the {self.TIMEOUT_SECONDS} second limit")
+                        try:
+                            returncode = process.wait(timeout=min(self.POLL_SECONDS, remaining))
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+            if returncode != 0 or not os.path.getsize(staged_path):
+                end = errors.seek(0, os.SEEK_END)
+                errors.seek(max(0, end - 4096))
+                lines = errors.read().decode(errors="replace").strip().splitlines()
+                raise RuntimeError(lines[-1] if lines else "FFmpeg produced no usable output")
+
+    def run(self):
+        try:
+            self._check_cancelled()
+            with atomic_output(self.destination) as staged_path:
+                with tempfile.TemporaryDirectory(prefix="picted_webm_") as temp_dir:
+                    frame_path = os.path.join(temp_dir, "frame.png")
+                    flatten_on_white(self.image).save(frame_path, format="PNG", compress_level=1)
+                    self._check_cancelled()
+                    self._encode(frame_path, staged_path)
+                size = os.path.getsize(staged_path)
+                self._check_cancelled()
+            self.output_size = size
+        except WebMExportCancelled:
+            self.cancelled = True
+        except Exception as exc:
+            self.error = str(exc) or type(exc).__name__
+        finally:
+            self.image = None
+
+
 class ImageCanvas(QLabel):
     draw_started = Signal(QPoint)
     draw_moved = Signal(QPoint, QPoint)
@@ -586,6 +673,12 @@ class ImageCanvas(QLabel):
         self.update()
 
 class PhotoEditor(QMainWindow):
+    MAX_IMAGE_PIXELS = 32_000_000
+    MAX_IMAGE_SIDE = 16_384
+    MAX_PREVIEW_PIXELS = 2_000_000
+    MAX_PREVIEW_SIDE = 2_048
+    DRAW_REFRESH_MS = 33
+
     SAVE_OPTIONS = {
         "PNG": {"optimize": True},
         "JPEG": {"quality": 95, "optimize": True},
@@ -613,6 +706,12 @@ class PhotoEditor(QMainWindow):
         self.remove_bg_thread = None
         self.remove_bg_progress = None
         self._remove_bg_revision = None
+        self.webm_thread = None
+        self.webm_progress = None
+        self._draw_preview_timer = QTimer(self)
+        self._draw_preview_timer.setSingleShot(True)
+        self._draw_preview_timer.setInterval(self.DRAW_REFRESH_MS)
+        self._draw_preview_timer.timeout.connect(self._refresh_draw_preview)
 
         self.init_ui()
 
@@ -911,34 +1010,48 @@ class PhotoEditor(QMainWindow):
                 self.zoom_out()
 
     def update_display(self):
+        self._draw_preview_timer.stop()
         self._render_image_on_canvas(reset_selection=True)
 
-    def _render_image_on_canvas(self, reset_selection: bool):
+    @Slot()
+    def _refresh_draw_preview(self):
+        self._render_image_on_canvas(reset_selection=False, fast=True)
+
+    @classmethod
+    def _validate_image_size(cls, size):
+        w, h = size
+        if not (0 < w <= cls.MAX_IMAGE_SIDE and 0 < h <= cls.MAX_IMAGE_SIDE and w * h <= cls.MAX_IMAGE_PIXELS):
+            raise ValueError(
+                f"Image size {w:,} × {h:,} exceeds the editor limits "
+                f"({cls.MAX_IMAGE_PIXELS:,} pixels and {cls.MAX_IMAGE_SIDE:,} px per side)."
+            )
+
+    def _preview_scale_limit(self):
+        w, h = self.pil_image.size
+        return min(self.MAX_PREVIEW_SIDE / max(w, h), sqrt(self.MAX_PREVIEW_PIXELS / (w * h)))
+
+    def _render_image_on_canvas(self, reset_selection: bool, *, fast=False):
         """Render the source image onto the canvas without losing alpha data."""
         if self.pil_image is None:
             return
 
         w, h = self.pil_image.size
-        zoom_pct = int(self.zoom_factor * 100)
-        self.info_label.setText(f"Dimension:\n{w} x {h} px\nZoom: {zoom_pct}%")
+        scale = min(self.zoom_factor, self._preview_scale_limit())
+        disp_w = max(1, int(w * scale))
+        disp_h = max(1, int(h * scale))
+        if reset_selection:
+            label = " (preview limit)" if scale < self.zoom_factor else ""
+            self.info_label.setText(f"Dimension:\n{w} x {h} px\nZoom: {scale:.0%}{label}")
 
-        disp_w = max(1, int(w * self.zoom_factor))
-        disp_h = max(1, int(h * self.zoom_factor))
-
-        img = self.pil_image.convert("RGBA")
+        img = self.pil_image
+        if img.size != (disp_w, disp_h):
+            resample = Image.Resampling.NEAREST if fast else Image.Resampling.BILINEAR
+            img = img.resize((disp_w, disp_h), resample)
+        if img.mode != "RGBA":
+            img = img.convert("RGBA")
         data = img.tobytes("raw", "RGBA")
-        qimage = QImage(data, w, h, QImage.Format_RGBA8888)
-        pixmap = QPixmap.fromImage(qimage)
-
-        scaled_pixmap = pixmap.scaled(
-            disp_w, disp_h,
-            # Both dimensions already use the same zoom. Avoid a second aspect
-            # fit after rounding, which can leave empty space or a zero-sized side.
-            Qt.IgnoreAspectRatio,
-            Qt.SmoothTransformation
-        )
-
-        self.canvas.setPixmap(scaled_pixmap)
+        qimage = QImage(data, disp_w, disp_h, QImage.Format_RGBA8888)
+        self.canvas.setPixmap(QPixmap.fromImage(qimage))
         self.canvas.setFixedSize(disp_w, disp_h)
         if reset_selection:
             self.canvas.reset_selection()
@@ -993,6 +1106,7 @@ class PhotoEditor(QMainWindow):
             return
         try:
             with Image.open(file_path) as image:
+                self._validate_image_size(image.size)
                 ImageOps.exif_transpose(image, in_place=True)
                 original = self._editable_image(image)
                 working_image = original.copy()
@@ -1053,7 +1167,13 @@ class PhotoEditor(QMainWindow):
 
         target_width = int(w * factor)
         target_height = int(h * factor)
-        self.pil_image = self.pil_image.resize((target_width, target_height), Image.Resampling.LANCZOS)
+        try:
+            self._validate_image_size((target_width, target_height))
+            resized = self.pil_image.resize((target_width, target_height), Image.Resampling.LANCZOS)
+        except (ValueError, MemoryError) as exc:
+            QMessageBox.warning(self, "Cannot Upscale", str(exc) or "Not enough memory for this upscale.")
+            return
+        self.pil_image = resized
         self._record_edit()
         self.update_display()
         QMessageBox.information(self, f"Upscale {factor:g}x", f"Resized to {target_width}x{target_height}")
@@ -1091,15 +1211,17 @@ class PhotoEditor(QMainWindow):
     def zoom_in(self):
         if not self.pil_image:
             return
-        if self.zoom_factor < 5.0:
-            self.zoom_factor = round(self.zoom_factor + 0.15, 2)
+        limit = min(5.0, self._preview_scale_limit())
+        if self.zoom_factor < limit:
+            self.zoom_factor = min(limit, round(self.zoom_factor + 0.15, 2))
             self.update_display()
 
     def zoom_out(self):
         if not self.pil_image:
             return
-        if self.zoom_factor > 0.15:
-            self.zoom_factor = round(self.zoom_factor - 0.15, 2)
+        effective_zoom = min(self.zoom_factor, self._preview_scale_limit())
+        if effective_zoom > 0.15:
+            self.zoom_factor = max(0.15, round(effective_zoom - 0.15, 2))
             self.update_display()
 
     def reset_zoom(self):
@@ -1182,10 +1304,10 @@ class PhotoEditor(QMainWindow):
             else:
                 draw.ellipse((x - low, y - low, x + high, y + high), fill=color)
 
-        # Rebuild preview from PIL instead of clearing an opaque QPixmap. This
-        # keeps on-screen pixels identical to the saved image, including alpha.
         self._record_edit()
-        self._render_image_on_canvas(reset_selection=False)
+        # Keep every stroke in the full-resolution image, but batch preview updates.
+        if not self._draw_preview_timer.isActive():
+            self._draw_preview_timer.start()
 
     def on_draw_started(self, point: QPoint):
         if not self.pil_image:
@@ -1261,6 +1383,10 @@ class PhotoEditor(QMainWindow):
         self.btn_remove_bg.setEnabled(True)
 
     def closeEvent(self, event):
+        if self.webm_thread is not None:
+            QMessageBox.warning(self, "WebM Export in Progress", "Finish or cancel the export before closing PictEd.")
+            event.ignore()
+            return
         if self.remove_bg_thread is not None:
             QMessageBox.warning(
                 self,
@@ -1301,11 +1427,7 @@ class PhotoEditor(QMainWindow):
         img = self._editable_image(self.pil_image)
         if fmt in ("PNG", "WEBP", "AVIF"):
             return img
-        if img.mode == "RGBA":
-            background = Image.new("RGB", img.size, (255, 255, 255))
-            background.paste(img, mask=img.getchannel("A"))
-            return background
-        return img
+        return flatten_on_white(img)
 
     @staticmethod
     def _resolve_save_format(file_path: str, selected_filter: str = ""):
@@ -1363,6 +1485,9 @@ class PhotoEditor(QMainWindow):
         QMessageBox.information(self, "Converted", f"Saved {fmt} ({size_kb:.1f} KB)\n{file_path}")
 
     def convert_to_webm(self):
+        if self.webm_thread is not None:
+            self.webm_progress.show()
+            return
         if not self.pil_image:
             QMessageBox.warning(self, "Warning", "No image loaded!")
             return
@@ -1391,51 +1516,45 @@ class PhotoEditor(QMainWindow):
         if not ok or not self._confirm_overwrite(file_path):
             return
 
-        frame = self._prepare_for_save("WEBM")
-        w, h = frame.size
-        even_w, even_h = w - (w % 2), h - (h % 2)
-        if even_w != w or even_h != h:
-            # yuv420p requires even dimensions
-            frame = frame.crop((0, 0, even_w, even_h))
-
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        self.statusBar().showMessage("Rendering WebM video…")
         try:
-            with atomic_output(file_path) as staged_path:
-                with tempfile.TemporaryDirectory(prefix="picted_webm_") as tmp_dir:
-                    frame_path = os.path.join(tmp_dir, "frame.png")
-                    frame.save(frame_path, format="PNG")
-                    cmd = [
-                        ffmpeg_path, "-y", "-loop", "1", "-i", frame_path,
-                        "-t", str(duration), "-r", "30",
-                        "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p",
-                        "-b:v", "0", "-crf", "32", "-an", staged_path,
-                    ]
-                    proc = subprocess.run(cmd, capture_output=True, text=True)
-                    if proc.returncode != 0 or not os.path.getsize(staged_path):
-                        stderr_lines = (proc.stderr or "").strip().splitlines()
-                        raise RuntimeError(stderr_lines[-1] if stderr_lines else "ffmpeg produced no usable output")
-        except Exception as exc:
-            error_msg = str(exc)
-        else:
-            error_msg = None
-        finally:
-            QApplication.restoreOverrideCursor()
-
-        if error_msg is not None:
-            QMessageBox.critical(
-                self, "Conversion Failed",
-                f"Cannot create WebM:\n{error_msg or 'unknown ffmpeg error'}"
-            )
-            self.statusBar().showMessage("WebM conversion failed")
+            snapshot = self.pil_image.copy()
+        except MemoryError:
+            QMessageBox.critical(self, "Conversion Failed", "Not enough memory to prepare the WebM export.")
             return
+        self.webm_thread = WebMExportThread(snapshot, ffmpeg_path, file_path, duration)
+        self.webm_progress = QProgressDialog("Rendering WebM video…", "Cancel", 0, 0, self)
+        self.webm_progress.setWindowTitle("Export WebM")
+        self.webm_progress.setWindowModality(Qt.NonModal)
+        self.webm_progress.setMinimumDuration(0)
+        self.webm_progress.canceled.connect(self._cancel_webm_export)
+        self.webm_thread.finished.connect(self._on_webm_finished)
+        self.webm_progress.show()
+        self.statusBar().showMessage("Rendering WebM video…")
+        self.webm_thread.start()
 
-        size_mb = os.path.getsize(file_path) / (1024 * 1024)
-        self.statusBar().showMessage(f"Converted to WebM: {file_path}")
-        QMessageBox.information(
-            self, "Converted",
-            f"Saved WebM video ({duration}s, {size_mb:.2f} MB)\n{file_path}"
-        )
+    @Slot()
+    def _cancel_webm_export(self):
+        if self.webm_thread is not None:
+            self.webm_thread.cancel_requested.set()
+            self.statusBar().showMessage("Cancelling WebM export…")
+
+    @Slot()
+    def _on_webm_finished(self):
+        worker = self.webm_thread
+        self.webm_progress.hide()
+        self.webm_progress.deleteLater()
+        self.webm_progress = None
+        self.webm_thread = None
+        worker.deleteLater()
+        if worker.cancelled:
+            self.statusBar().showMessage("WebM export cancelled", 5000)
+            return
+        if worker.error is not None:
+            self.statusBar().showMessage("WebM conversion failed")
+            QMessageBox.critical(self, "Conversion Failed", f"Cannot create WebM:\n{worker.error}")
+            return
+        size_mb = worker.output_size / (1024 * 1024)
+        self.statusBar().showMessage(f"Saved WebM ({worker.duration}s, {size_mb:.2f} MB): {worker.destination}")
 
     def save_image(self) -> bool:
         if not self.pil_image:

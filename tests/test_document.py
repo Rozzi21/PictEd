@@ -1,5 +1,4 @@
 import os
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -157,19 +156,24 @@ class DocumentProtectionTests(unittest.TestCase):
         target = self.directory / "target.webm"
         target.write_bytes(b"existing video")
 
-        def fail_ffmpeg(cmd, **options):
-            self.assertNotEqual(Path(cmd[-1]), target)
-            Path(cmd[-1]).write_bytes(b"partial video")
-            return subprocess.CompletedProcess(cmd, 1, stderr="encoder failed")
+        def fail_ffmpeg(frame_path, staged_path):
+            self.assertNotEqual(Path(staged_path), target)
+            Path(staged_path).write_bytes(b"partial video")
+            raise RuntimeError("encoder failed")
 
         with patch("main.shutil.which", return_value="ffmpeg"), \
              patch("main.QInputDialog.getInt", return_value=(5, True)), \
              patch.object(QFileDialog, "getSaveFileName", return_value=(str(target), "WebM video (*.webm)")), \
              patch.object(QMessageBox, "question", return_value=QMessageBox.Yes), \
              patch.object(QMessageBox, "critical") as error, \
-             patch("main.subprocess.run", side_effect=fail_ffmpeg) as run:
+             patch("main.WebMExportThread._encode", side_effect=fail_ffmpeg) as encode:
             self.editor.convert_to_webm()
-        run.assert_called_once()
+            worker = self.editor.webm_thread
+            self.assertIsNotNone(worker)
+            self.assertTrue(worker.wait(5000))
+            self.app.processEvents()
+        encode.assert_called_once()
+        self.assertIsNone(self.editor.webm_thread)
         self.assertIn("encoder failed", error.call_args.args[2])
         self.assertEqual(target.read_bytes(), b"existing video")
         self.assertEqual(list(self.directory.glob(".picted-*")), [])
