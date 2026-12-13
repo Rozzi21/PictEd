@@ -24,7 +24,6 @@ class EraserDrawingTests(unittest.TestCase):
         self.editor.update_display()
 
     def tearDown(self):
-        self.editor.close()
         self.editor.deleteLater()
 
     def test_eraser_clears_alpha_at_zoomed_canvas_coordinate(self):
@@ -33,6 +32,7 @@ class EraserDrawingTests(unittest.TestCase):
         self.assertEqual(self.editor.pil_image.mode, "RGBA")
         self.assertEqual(self.editor.pil_image.getpixel((10, 10))[3], 0)
         self.assertEqual(self.editor.pil_image.getpixel((0, 0))[3], 255)
+        self.assertTrue(self.editor.isWindowModified())
 
 
 if __name__ == "__main__":

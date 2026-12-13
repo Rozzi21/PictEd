@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import traceback
+from contextlib import contextmanager, suppress
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QFileDialog, QLabel, QMessageBox, QScrollArea, QFrame,
@@ -13,7 +14,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import (
     QPixmap, QImage, QPainter, QPen, QColor, QWheelEvent, QAction
 )
-from PySide6.QtCore import Qt, QRect, QPoint, QThread, Signal
+from PySide6.QtCore import Qt, QRect, QPoint, QThread, Signal, Slot
 from PIL import Image, ImageEnhance, ImageFilter, ImageDraw
 
 base_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
@@ -23,6 +24,24 @@ if os.path.exists(models_dir):
 
 import onnxruntime as ort
 from rembg import new_session, remove
+
+
+@contextmanager
+def atomic_output(file_path):
+    """Stage output beside its destination and replace it only on success."""
+    destination = os.path.abspath(file_path)
+    fd, staged_path = tempfile.mkstemp(
+        prefix=".picted-", suffix=os.path.splitext(destination)[1],
+        dir=os.path.dirname(destination),
+    )
+    try:
+        os.close(fd)
+        yield staged_path
+        os.replace(staged_path, destination)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(staged_path)
+
 
 STYLESHEET = """
 QMainWindow {
@@ -570,7 +589,7 @@ class PhotoEditor(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("PictEd — Photo Editor")
+        self.setWindowTitle("PictEd — Photo Editor[*]")
         self.resize(1200, 800)
         self.setMinimumSize(900, 600)
 
@@ -578,12 +597,16 @@ class PhotoEditor(QMainWindow):
         self.original_image = None
         self.current_path = None
         self.last_dir = None
+        # Never reused, including when opening another document.
+        self._image_revision = 0
+        self._at_original = True
         self.zoom_factor = 1.0
         self.tool = "select"
         self.brush_color = QColor("#ff3b30")
         self.brush_size = 20
         self.remove_bg_thread = None
         self.remove_bg_progress = None
+        self._remove_bg_revision = None
 
         self.init_ui()
 
@@ -918,22 +941,46 @@ class PhotoEditor(QMainWindow):
         directory = self.last_dir or os.getcwd()
         return os.path.join(directory, f"{stem}.{ext}")
 
+    def _record_edit(self, *, at_original=False):
+        self._image_revision += 1
+        self._at_original = at_original
+        self.setWindowModified(True)
+
+    def _confirm_unsaved_changes(self):
+        if not self.isWindowModified():
+            return True
+        choice = QMessageBox.warning(
+            self, "Unsaved Changes", "Save your changes before continuing?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Cancel,
+        )
+        if choice == QMessageBox.Save:
+            return self.save_image()
+        return choice == QMessageBox.Discard
+
     def open_image(self):
         file_path, _ = QFileDialog.getOpenFileName(
             self, "Open Image", self.last_dir or "", "Images (*.png *.jpg *.jpeg *.bmp *.webp *.avif)"
         )
-        if file_path:
-            try:
-                self.original_image = Image.open(file_path).convert("RGB")
-            except Exception as exc:
-                QMessageBox.critical(self, "Error", f"Failed to open image:\n{exc}")
-                return
-            self.current_path = file_path
-            self.last_dir = os.path.dirname(os.path.abspath(file_path))
-            self.pil_image = self.original_image.copy()
-            self.zoom_factor = 1.0
-            self.update_display()
-            self.statusBar().showMessage(f"Opened: {os.path.basename(file_path)}")
+        if not file_path or not self._confirm_unsaved_changes():
+            return
+        try:
+            with Image.open(file_path) as image:
+                original = image.convert("RGB")
+            working_image = original.copy()
+        except Exception as exc:
+            QMessageBox.critical(self, "Error", f"Failed to open image:\n{exc}")
+            return
+        self.original_image = original
+        self.pil_image = working_image
+        self.current_path = os.path.abspath(file_path)
+        self.last_dir = os.path.dirname(self.current_path)
+        self.zoom_factor = 1.0
+        self._image_revision += 1
+        self._at_original = True
+        self.setWindowModified(False)
+        self.update_display()
+        self.statusBar().showMessage(f"Opened: {os.path.basename(file_path)}")
 
     def crop_image(self):
         if not self.pil_image:
@@ -964,6 +1011,7 @@ class PhotoEditor(QMainWindow):
         bottom = max(top + 1, min(bottom, h))
 
         self.pil_image = self.pil_image.crop((left, top, right, bottom))
+        self._record_edit()
         self.update_display()
 
     def flip_horizontal(self):
@@ -971,6 +1019,7 @@ class PhotoEditor(QMainWindow):
             QMessageBox.warning(self, "Warning", "No image loaded!")
             return
         self.pil_image = self.pil_image.transpose(Image.FLIP_LEFT_RIGHT)
+        self._record_edit()
         self.update_display()
 
     def flip_vertical(self):
@@ -978,6 +1027,7 @@ class PhotoEditor(QMainWindow):
             QMessageBox.warning(self, "Warning", "No image loaded!")
             return
         self.pil_image = self.pil_image.transpose(Image.FLIP_TOP_BOTTOM)
+        self._record_edit()
         self.update_display()
 
     def upscale_image(self, factor: float):
@@ -992,6 +1042,7 @@ class PhotoEditor(QMainWindow):
         target_width = int(w * factor)
         target_height = int(h * factor)
         self.pil_image = self.pil_image.resize((target_width, target_height), Image.Resampling.LANCZOS)
+        self._record_edit()
         self.update_display()
         QMessageBox.information(self, f"Upscale {factor:g}x", f"Resized to {target_width}x{target_height}")
 
@@ -1016,6 +1067,7 @@ class PhotoEditor(QMainWindow):
         img_enhanced = enhancer.enhance(1.1)
 
         self.pil_image = img_enhanced.filter(ImageFilter.DETAIL)
+        self._record_edit()
         self.update_display()
         QMessageBox.information(self, "Enhance Quality", "Image sharpness, contrast, and detail enhanced!")
 
@@ -1045,6 +1097,7 @@ class PhotoEditor(QMainWindow):
             return
 
         self.pil_image = self.pil_image.convert("L").convert("RGB")
+        self._record_edit()
         self.update_display()
 
     def set_tool(self, tool: str):
@@ -1126,6 +1179,7 @@ class PhotoEditor(QMainWindow):
 
         # Rebuild preview from PIL instead of clearing an opaque QPixmap. This
         # keeps on-screen pixels identical to the saved image, including alpha.
+        self._record_edit()
         self._render_image_on_canvas(reset_selection=False)
 
     def on_draw_started(self, point: QPoint):
@@ -1152,7 +1206,7 @@ class PhotoEditor(QMainWindow):
             QMessageBox.warning(self, "Warning", "No image loaded!")
             return
 
-        if self.remove_bg_thread and self.remove_bg_thread.isRunning():
+        if self.remove_bg_thread is not None:
             return
 
         self.btn_remove_bg.setEnabled(False)
@@ -1166,34 +1220,43 @@ class PhotoEditor(QMainWindow):
         self.remove_bg_progress.show()
         self.statusBar().showMessage("Removing background…")
 
+        self._remove_bg_revision = self._image_revision
         self.remove_bg_thread = RemoveBgThread(self.pil_image.copy())
+        self.remove_bg_thread.status_signal.connect(self.remove_bg_progress.setLabelText)
+        self.remove_bg_thread.finished_signal.connect(self._on_remove_bg_result)
+        self.remove_bg_thread.error_signal.connect(self._on_remove_bg_error)
+        self.remove_bg_thread.finished.connect(self._on_remove_bg_finished)
+        self.remove_bg_thread.start()
 
-        def on_finished(result_img):
-            self.remove_bg_progress.close()
-            self.pil_image = result_img
-            self.update_display()
-            self.statusBar().showMessage("Background removed ✓")
-            QMessageBox.information(self, "Remove Background", "Background removed successfully!")
+    @Slot(object)
+    def _on_remove_bg_result(self, result_img):
+        if self._remove_bg_revision != self._image_revision:
+            self.statusBar().showMessage("Background removal result discarded: image changed", 5000)
+            return
+        self.pil_image = result_img
+        self._record_edit()
+        self.update_display()
+        self.statusBar().showMessage("Background removed ✓")
 
-        def on_error(err_msg):
-            self.remove_bg_progress.close()
+    @Slot(str)
+    def _on_remove_bg_error(self, err_msg):
+        if self._remove_bg_revision == self._image_revision:
+            self.remove_bg_progress.hide()
             self.statusBar().showMessage("Background removal failed")
             QMessageBox.critical(self, "Error", f"Failed to remove background: {err_msg}")
 
-        def on_thread_finished():
-            self.btn_remove_bg.setEnabled(True)
-            self.remove_bg_thread.deleteLater()
-            self.remove_bg_thread = None
-            self.remove_bg_progress = None
-
-        self.remove_bg_thread.status_signal.connect(self.remove_bg_progress.setLabelText)
-        self.remove_bg_thread.finished_signal.connect(on_finished)
-        self.remove_bg_thread.error_signal.connect(on_error)
-        self.remove_bg_thread.finished.connect(on_thread_finished)
-        self.remove_bg_thread.start()
+    @Slot()
+    def _on_remove_bg_finished(self):
+        self.remove_bg_progress.hide()
+        self.remove_bg_progress.deleteLater()
+        self.remove_bg_thread.deleteLater()
+        self.remove_bg_progress = None
+        self.remove_bg_thread = None
+        self._remove_bg_revision = None
+        self.btn_remove_bg.setEnabled(True)
 
     def closeEvent(self, event):
-        if self.remove_bg_thread and self.remove_bg_thread.isRunning():
+        if self.remove_bg_thread is not None:
             QMessageBox.warning(
                 self,
                 "Background Removal in Progress",
@@ -1201,12 +1264,22 @@ class PhotoEditor(QMainWindow):
             )
             event.ignore()
             return
-        event.accept()
+        if self._confirm_unsaved_changes():
+            event.accept()
+        else:
+            event.ignore()
 
     def reset_image(self):
-        if not self.original_image:
+        if self.original_image is None or self._at_original:
+            return
+        choice = QMessageBox.question(
+            self, "Reset to Original", "Discard the current edits and restore the opened image?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if choice != QMessageBox.Yes:
             return
         self.pil_image = self.original_image.copy()
+        self._record_edit(at_original=True)
         self.update_display()
 
     def _prepare_for_save(self, fmt: str) -> Image.Image:
@@ -1228,9 +1301,24 @@ class PhotoEditor(QMainWindow):
         mapping = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP", ".avif": "AVIF"}
         fmt = mapping.get(os.path.splitext(file_path)[1].lower())
         if fmt is None:
-            fmt = "JPEG" if "JPEG" in selected_filter.upper() else "PNG"
-            file_path += ".jpg" if fmt == "JPEG" else ".png"
+            default_extensions = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp", "AVIF": ".avif"}
+            filter_format = selected_filter.partition(" ")[0].upper()
+            fmt = filter_format if filter_format in default_extensions else "PNG"
+            file_path += default_extensions[fmt]
         return fmt, file_path
+
+    def _confirm_overwrite(self, file_path):
+        if not os.path.lexists(file_path):
+            return True
+        return QMessageBox.question(
+            self, "Replace File?", f"Replace the existing file?\n{file_path}",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) == QMessageBox.Yes
+
+    def _write_image(self, fmt, file_path):
+        img = self._prepare_for_save(fmt)
+        with atomic_output(file_path) as staged_path:
+            img.save(staged_path, format=fmt, **self.SAVE_OPTIONS.get(fmt, {}))
 
     def convert_format(self, fmt: str):
         if not self.pil_image:
@@ -1241,16 +1329,18 @@ class PhotoEditor(QMainWindow):
         ext = {"PNG": "png", "WEBP": "webp", "AVIF": "avif"}.get(fmt, fmt.lower())
 
         file_path, _ = QFileDialog.getSaveFileName(
-            self, f"Convert to {fmt}", self._default_save_path(ext), f"{fmt} (*.{ext})"
+            self, f"Convert to {fmt}", self._default_save_path(ext), f"{fmt} (*.{ext})",
+            options=QFileDialog.Option.DontConfirmOverwrite,
         )
         if not file_path:
             return
         if not file_path.lower().endswith(f".{ext}"):
             file_path = f"{file_path}.{ext}"
+        if not self._confirm_overwrite(file_path):
+            return
 
         try:
-            img = self._prepare_for_save(fmt)
-            img.save(file_path, format=fmt, **self.SAVE_OPTIONS.get(fmt, {}))
+            self._write_image(fmt, file_path)
         except Exception as exc:
             QMessageBox.critical(self, "Conversion Failed", f"Cannot convert to {fmt}:\n{exc}")
             self.statusBar().showMessage(f"{fmt} conversion failed")
@@ -1275,7 +1365,8 @@ class PhotoEditor(QMainWindow):
             return
 
         file_path, _ = QFileDialog.getSaveFileName(
-            self, "Convert to WebM", self._default_save_path("webm"), "WebM video (*.webm)"
+            self, "Convert to WebM", self._default_save_path("webm"), "WebM video (*.webm)",
+            options=QFileDialog.Option.DontConfirmOverwrite,
         )
         if not file_path:
             return
@@ -1285,7 +1376,7 @@ class PhotoEditor(QMainWindow):
         duration, ok = QInputDialog.getInt(
             self, "WebM Duration", "Video length (seconds):", 5, 1, 60, 1
         )
-        if not ok:
+        if not ok or not self._confirm_overwrite(file_path):
             return
 
         frame = self.pil_image.convert("RGB")
@@ -1295,31 +1386,31 @@ class PhotoEditor(QMainWindow):
             # yuv420p requires even dimensions
             frame = frame.crop((0, 0, even_w, even_h))
 
-        tmp_dir = tempfile.mkdtemp(prefix="picted_webm_")
-        frame_path = os.path.join(tmp_dir, "frame.png")
-        error_msg = None
-
         QApplication.setOverrideCursor(Qt.WaitCursor)
         self.statusBar().showMessage("Rendering WebM video…")
         try:
-            frame.save(frame_path, format="PNG")
-            cmd = [
-                ffmpeg_path, "-y", "-loop", "1", "-i", frame_path,
-                "-t", str(duration), "-r", "30",
-                "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p",
-                "-b:v", "0", "-crf", "32", "-an", file_path,
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            if proc.returncode != 0:
-                stderr_lines = (proc.stderr or "").strip().splitlines()
-                error_msg = stderr_lines[-1] if stderr_lines else "ffmpeg failed"
+            with atomic_output(file_path) as staged_path:
+                with tempfile.TemporaryDirectory(prefix="picted_webm_") as tmp_dir:
+                    frame_path = os.path.join(tmp_dir, "frame.png")
+                    frame.save(frame_path, format="PNG")
+                    cmd = [
+                        ffmpeg_path, "-y", "-loop", "1", "-i", frame_path,
+                        "-t", str(duration), "-r", "30",
+                        "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p",
+                        "-b:v", "0", "-crf", "32", "-an", staged_path,
+                    ]
+                    proc = subprocess.run(cmd, capture_output=True, text=True)
+                    if proc.returncode != 0 or not os.path.getsize(staged_path):
+                        stderr_lines = (proc.stderr or "").strip().splitlines()
+                        raise RuntimeError(stderr_lines[-1] if stderr_lines else "ffmpeg produced no usable output")
         except Exception as exc:
             error_msg = str(exc)
+        else:
+            error_msg = None
         finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
             QApplication.restoreOverrideCursor()
 
-        if error_msg or not os.path.exists(file_path):
+        if error_msg is not None:
             QMessageBox.critical(
                 self, "Conversion Failed",
                 f"Cannot create WebM:\n{error_msg or 'unknown ffmpeg error'}"
@@ -1334,29 +1425,35 @@ class PhotoEditor(QMainWindow):
             f"Saved WebM video ({duration}s, {size_mb:.2f} MB)\n{file_path}"
         )
 
-    def save_image(self):
+    def save_image(self) -> bool:
         if not self.pil_image:
             QMessageBox.warning(self, "Warning", "No image loaded!")
-            return
+            return False
 
         file_path, selected_filter = QFileDialog.getSaveFileName(
             self, "Save Image", self._default_save_path("png"),
-            "PNG (*.png);;JPEG (*.jpg *.jpeg);;WebP (*.webp);;AVIF (*.avif)"
+            "PNG (*.png);;JPEG (*.jpg *.jpeg);;WebP (*.webp);;AVIF (*.avif)",
+            options=QFileDialog.Option.DontConfirmOverwrite,
         )
         if not file_path:
-            return
+            return False
 
+        fmt, file_path = self._resolve_save_format(file_path, selected_filter)
+        if not self._confirm_overwrite(file_path):
+            return False
         try:
-            fmt, file_path = self._resolve_save_format(file_path, selected_filter)
-            img = self._prepare_for_save(fmt)
-            img.save(file_path, format=fmt, **self.SAVE_OPTIONS.get(fmt, {}))
+            self._write_image(fmt, file_path)
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"Failed to save image:\n{exc}")
             self.statusBar().showMessage("Save failed")
-            return
+            return False
 
+        self.current_path = os.path.abspath(file_path)
+        self.last_dir = os.path.dirname(self.current_path)
+        self.setWindowModified(False)
         self.statusBar().showMessage(f"Saved: {file_path}")
         QMessageBox.information(self, "Saved", f"Saved to {file_path}")
+        return not self.isWindowModified()
 
 
 if __name__ == "__main__":
