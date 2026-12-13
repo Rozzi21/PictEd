@@ -15,7 +15,7 @@ from PySide6.QtGui import (
     QPixmap, QImage, QPainter, QPen, QColor, QWheelEvent, QAction
 )
 from PySide6.QtCore import Qt, QRect, QPoint, QThread, Signal, Slot
-from PIL import Image, ImageEnhance, ImageFilter, ImageDraw
+from PIL import Image, ImageEnhance, ImageFilter, ImageDraw, ImageOps
 
 base_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 models_dir = os.path.join(base_dir, 'models')
@@ -557,8 +557,13 @@ class ImageCanvas(QLabel):
         if event.button() == Qt.LeftButton and self.is_selecting:
             self.end_point = event.position().toPoint()
             self.is_selecting = False
-            self.crop_rect = QRect(self.start_point, self.end_point).normalized()
+            self.crop_rect = self._selection_rect() if self.start_point != self.end_point else QRect()
             self.update()
+
+    def _selection_rect(self):
+        x1, y1 = self.start_point.x(), self.start_point.y()
+        x2, y2 = self.end_point.x(), self.end_point.y()
+        return QRect(min(x1, x2), min(y1, y2), abs(x2 - x1) + 1, abs(y2 - y1) + 1)
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -567,13 +572,14 @@ class ImageCanvas(QLabel):
 
         painter = QPainter(self)
         if self.is_selecting or not self.crop_rect.isEmpty():
-            current_rect = QRect(self.start_point, self.end_point).normalized() if self.is_selecting else self.crop_rect
+            current_rect = self._selection_rect() if self.is_selecting else self.crop_rect
             pen = QPen(QColor("#c3c0ff"), 2, Qt.DashLine)
             painter.setPen(pen)
             painter.drawRect(current_rect)
             painter.fillRect(current_rect, QColor(195, 192, 255, 40))
 
     def reset_selection(self):
+        self.is_selecting = False
         self.crop_rect = QRect()
         self.start_point = QPoint()
         self.end_point = QPoint()
@@ -916,8 +922,8 @@ class PhotoEditor(QMainWindow):
         zoom_pct = int(self.zoom_factor * 100)
         self.info_label.setText(f"Dimension:\n{w} x {h} px\nZoom: {zoom_pct}%")
 
-        disp_w = int(w * self.zoom_factor)
-        disp_h = int(h * self.zoom_factor)
+        disp_w = max(1, int(w * self.zoom_factor))
+        disp_h = max(1, int(h * self.zoom_factor))
 
         img = self.pil_image.convert("RGBA")
         data = img.tobytes("raw", "RGBA")
@@ -926,7 +932,9 @@ class PhotoEditor(QMainWindow):
 
         scaled_pixmap = pixmap.scaled(
             disp_w, disp_h,
-            Qt.KeepAspectRatio,
+            # Both dimensions already use the same zoom. Avoid a second aspect
+            # fit after rounding, which can leave empty space or a zero-sized side.
+            Qt.IgnoreAspectRatio,
             Qt.SmoothTransformation
         )
 
@@ -934,6 +942,25 @@ class PhotoEditor(QMainWindow):
         self.canvas.setFixedSize(disp_w, disp_h)
         if reset_selection:
             self.canvas.reset_selection()
+
+    def _image_box_for_canvas_rect(self, rect: QRect):
+        """Map a clipped canvas rectangle to a half-open box in image pixels."""
+        pixmap = self.canvas.pixmap()
+        if self.pil_image is None or pixmap is None or pixmap.isNull():
+            return None
+        display_w, display_h = pixmap.width(), pixmap.height()
+        visible = rect.intersected(QRect(0, 0, display_w, display_h))
+        if visible.isEmpty():
+            return None
+
+        image_w, image_h = self.pil_image.size
+        # Round outward so partially selected image pixels are included.
+        return (
+            visible.left() * image_w // display_w,
+            visible.top() * image_h // display_h,
+            ((visible.right() + 1) * image_w + display_w - 1) // display_w,
+            ((visible.bottom() + 1) * image_h + display_h - 1) // display_h,
+        )
 
     def _default_save_path(self, ext: str) -> str:
         """Default save location: same directory the image was opened from."""
@@ -966,8 +993,11 @@ class PhotoEditor(QMainWindow):
             return
         try:
             with Image.open(file_path) as image:
-                original = image.convert("RGB")
-            working_image = original.copy()
+                ImageOps.exif_transpose(image, in_place=True)
+                original = self._editable_image(image)
+                working_image = original.copy()
+                if original is image:
+                    original = working_image.copy()
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"Failed to open image:\n{exc}")
             return
@@ -987,30 +1017,12 @@ class PhotoEditor(QMainWindow):
             QMessageBox.warning(self, "Warning", "No image loaded!")
             return
 
-        rect = self.canvas.crop_rect
-        if rect.isEmpty() or rect.width() < 5 or rect.height() < 5:
+        box = self._image_box_for_canvas_rect(self.canvas.crop_rect)
+        if box is None:
             QMessageBox.warning(self, "Warning", "Please click and drag to select crop area first!")
             return
 
-        w, h = self.pil_image.size
-        pixmap = self.canvas.pixmap()
-        if not pixmap:
-            return
-
-        scale_x = w / pixmap.width()
-        scale_y = h / pixmap.height()
-
-        left = int(rect.left() * scale_x)
-        top = int(rect.top() * scale_y)
-        right = int(rect.right() * scale_x)
-        bottom = int(rect.bottom() * scale_y)
-
-        left = max(0, min(left, w))
-        top = max(0, min(top, h))
-        right = max(left + 1, min(right, w))
-        bottom = max(top + 1, min(bottom, h))
-
-        self.pil_image = self.pil_image.crop((left, top, right, bottom))
+        self.pil_image = self.pil_image.crop(box)
         self._record_edit()
         self.update_display()
 
@@ -1057,7 +1069,9 @@ class PhotoEditor(QMainWindow):
             QMessageBox.warning(self, "Warning", "No image loaded!")
             return
 
-        enhancer = ImageEnhance.Sharpness(self.pil_image)
+        image = self.pil_image
+        alpha = image.getchannel("A") if image.mode == "RGBA" else None
+        enhancer = ImageEnhance.Sharpness(image.convert("RGB") if alpha is not None else image)
         img_sharp = enhancer.enhance(1.5)
 
         enhancer = ImageEnhance.Contrast(img_sharp)
@@ -1066,7 +1080,10 @@ class PhotoEditor(QMainWindow):
         enhancer = ImageEnhance.Color(img_contrast)
         img_enhanced = enhancer.enhance(1.1)
 
-        self.pil_image = img_enhanced.filter(ImageFilter.DETAIL)
+        enhanced = img_enhanced.filter(ImageFilter.DETAIL)
+        if alpha is not None:
+            enhanced.putalpha(alpha)
+        self.pil_image = enhanced
         self._record_edit()
         self.update_display()
         QMessageBox.information(self, "Enhance Quality", "Image sharpness, contrast, and detail enhanced!")
@@ -1096,7 +1113,11 @@ class PhotoEditor(QMainWindow):
             QMessageBox.warning(self, "Warning", "No image loaded!")
             return
 
-        self.pil_image = self.pil_image.convert("L").convert("RGB")
+        image = self.pil_image
+        gray = image.convert("L").convert("RGB")
+        if image.mode == "RGBA":
+            gray.putalpha(image.getchannel("A"))
+        self.pil_image = gray
         self._record_edit()
         self.update_display()
 
@@ -1134,17 +1155,10 @@ class PhotoEditor(QMainWindow):
         if not self.pil_image or not pixmap or pixmap.isNull():
             return
 
-        image_width, image_height = self.pil_image.size
-        scale_x = image_width / pixmap.width()
-        scale_y = image_height / pixmap.height()
-
         def image_point(point: QPoint):
-            x = round(point.x() * scale_x)
-            y = round(point.y() * scale_y)
-            return (
-                max(0, min(x, image_width - 1)),
-                max(0, min(y, image_height - 1)),
-            )
+            x = max(0, min(point.x(), pixmap.width() - 1))
+            y = max(0, min(point.y(), pixmap.height() - 1))
+            return self._image_box_for_canvas_rect(QRect(x, y, 1, 1))[:2]
 
         p1 = image_point(start)
         p2 = image_point(end)
@@ -1155,27 +1169,18 @@ class PhotoEditor(QMainWindow):
                 self.pil_image = self.pil_image.convert("RGBA")
             color = (0, 0, 0, 0)
         else:
-            color = (*self.brush_color.getRgb()[:3], 255)
+            rgb = self.brush_color.getRgb()[:3]
+            color = (*rgb, 255) if self.pil_image.mode == "RGBA" else rgb
 
         draw = ImageDraw.Draw(self.pil_image)
-        radius = width / 2
-        if p1 == p2:
-            draw.ellipse(
-                (p1[0] - radius, p1[1] - radius, p1[0] + radius, p1[1] + radius),
-                fill=color,
-            )
-        else:
+        if p1 != p2:
             draw.line((p1, p2), fill=color, width=width, joint="curve")
-            for point in (p1, p2):
-                draw.ellipse(
-                    (
-                        point[0] - radius,
-                        point[1] - radius,
-                        point[0] + radius,
-                        point[1] + radius,
-                    ),
-                    fill=color,
-                )
+        low, high = width // 2, (width - 1) // 2
+        for x, y in (p1,) if p1 == p2 else (p1, p2):
+            if width == 1:
+                draw.point((x, y), fill=color)
+            else:
+                draw.ellipse((x - low, y - low, x + high, y + high), fill=color)
 
         # Rebuild preview from PIL instead of clearing an opaque QPixmap. This
         # keeps on-screen pixels identical to the saved image, including alpha.
@@ -1233,7 +1238,7 @@ class PhotoEditor(QMainWindow):
         if self._remove_bg_revision != self._image_revision:
             self.statusBar().showMessage("Background removal result discarded: image changed", 5000)
             return
-        self.pil_image = result_img
+        self.pil_image = self._editable_image(result_img)
         self._record_edit()
         self.update_display()
         self.statusBar().showMessage("Background removed ✓")
@@ -1282,18 +1287,25 @@ class PhotoEditor(QMainWindow):
         self._record_edit(at_original=True)
         self.update_display()
 
+    @staticmethod
+    def _editable_image(image: Image.Image) -> Image.Image:
+        """Normalize decoded pixels to RGB or RGBA with explicit alpha."""
+        if image.mode in ("RGB", "RGBA") and "transparency" not in image.info:
+            return image
+        normalized = image.convert("RGBA" if image.has_transparency_data else "RGB")
+        normalized.info.pop("transparency", None)
+        return normalized
+
     def _prepare_for_save(self, fmt: str) -> Image.Image:
         """Return an image with a mode suitable for the target format."""
-        img = self.pil_image
-        has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+        img = self._editable_image(self.pil_image)
         if fmt in ("PNG", "WEBP", "AVIF"):
-            return img.convert("RGBA") if has_alpha else img.convert("RGB")
-        if has_alpha:
-            rgba = img.convert("RGBA")
-            background = Image.new("RGB", rgba.size, (255, 255, 255))
-            background.paste(rgba, mask=rgba.split()[-1])
+            return img
+        if img.mode == "RGBA":
+            background = Image.new("RGB", img.size, (255, 255, 255))
+            background.paste(img, mask=img.getchannel("A"))
             return background
-        return img.convert("RGB")
+        return img
 
     @staticmethod
     def _resolve_save_format(file_path: str, selected_filter: str = ""):
@@ -1379,7 +1391,7 @@ class PhotoEditor(QMainWindow):
         if not ok or not self._confirm_overwrite(file_path):
             return
 
-        frame = self.pil_image.convert("RGB")
+        frame = self._prepare_for_save("WEBM")
         w, h = frame.size
         even_w, even_h = w - (w % 2), h - (h % 2)
         if even_w != w or even_h != h:
