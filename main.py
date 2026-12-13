@@ -12,22 +12,12 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QFileDialog, QLabel, QMessageBox, QScrollArea, QFrame,
     QProgressDialog, QInputDialog, QColorDialog, QSlider, QButtonGroup,
-    QToolButton, QSizePolicy
 )
 from PySide6.QtGui import (
     QPixmap, QImage, QPainter, QPen, QColor, QWheelEvent, QAction
 )
 from PySide6.QtCore import Qt, QRect, QPoint, QThread, QTimer, Signal, Slot
 from PIL import Image, ImageEnhance, ImageFilter, ImageDraw, ImageOps
-
-base_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
-models_dir = os.path.join(base_dir, 'models')
-if os.path.exists(models_dir):
-    os.environ['U2NET_HOME'] = models_dir
-
-import onnxruntime as ort
-from rembg import new_session, remove
-
 
 @contextmanager
 def atomic_output(file_path):
@@ -496,16 +486,28 @@ class RemoveBgThread(QThread):
         self.pil_image = pil_image
 
     def run(self):
+        self.status_signal.emit("Loading AI support...")
+        base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        models_dir = os.path.join(base_dir, "models")
+        if os.path.isdir(models_dir):
+            os.environ.setdefault("U2NET_HOME", models_dir)
+        try:
+            from rembg import new_session, remove
+        except (ImportError, OSError) as exc:
+            self.error_signal.emit(
+                "Optional AI support is unavailable. Install requirements-ai.txt "
+                "in the same Python environment, then restart PictEd.\n\n"
+                f"Details: {exc}"
+            )
+            return
+        except Exception:
+            self.error_signal.emit(traceback.format_exc())
+            return
         try:
             if RemoveBgThread._session is None:
                 self.status_signal.emit("Loading AI model...")
-                session_options = ort.SessionOptions()
-                session_options.intra_op_num_threads = min(4, max(1, (os.cpu_count() or 2) - 1))
-                session_options.inter_op_num_threads = 1
-                session_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
                 RemoveBgThread._session = new_session(
                     "bria-rmbg",
-                    sess_opts=session_options,
                     providers=["CPUExecutionProvider"],
                 )
 
@@ -810,8 +812,8 @@ class PhotoEditor(QMainWindow):
         toolbar_layout.addWidget(self._tool_divider())
 
         # View tools
-        btn_zoom_in = self._make_tool_button("＋", "Zoom in (or scroll up)", self.zoom_in)
-        btn_zoom_out = self._make_tool_button("－", "Zoom out (or scroll down)", self.zoom_out)
+        btn_zoom_in = self._make_tool_button("＋", "Zoom in", self.zoom_in)
+        btn_zoom_out = self._make_tool_button("－", "Zoom out", self.zoom_out)
         btn_zoom_reset = self._make_tool_button("⊙", "Reset zoom to 100%", self.reset_zoom)
         for b in (btn_zoom_in, btn_zoom_out, btn_zoom_reset):
             toolbar_layout.addWidget(b)
@@ -891,7 +893,7 @@ class PhotoEditor(QMainWindow):
 
         self.canvas = ImageCanvas()
         self.canvas.setObjectName("canvas")
-        self.canvas.setText("DROP IMAGE TO START\n\nOpen Image  ·  Ctrl+O\nDrag canvas to select crop area")
+        self.canvas.setText("OPEN AN IMAGE TO START\n\nOpen Image  ·  Ctrl+O")
         self.canvas.draw_started.connect(self.on_draw_started)
         self.canvas.draw_moved.connect(self.on_draw_moved)
         self.canvas.draw_finished.connect(self.on_draw_finished)
@@ -915,7 +917,7 @@ class PhotoEditor(QMainWindow):
         workspace_label.setObjectName("workspace_label")
         context_layout.addWidget(workspace_label)
         context_layout.addStretch()
-        hint = QLabel("Scroll to zoom  ·  Space + drag to pan")
+        hint = QLabel("Drag to select a crop area  ·  Use the zoom buttons or scrollbars")
         hint.setObjectName("context_hint")
         context_layout.addWidget(hint)
         workspace_layout.addWidget(context_bar)
@@ -1497,7 +1499,7 @@ class PhotoEditor(QMainWindow):
             QMessageBox.critical(
                 self, "ffmpeg Not Found",
                 "ffmpeg is required to create WebM videos.\n"
-                "Install it (e.g. sudo apt install ffmpeg) and try again."
+                "Install an FFmpeg build with libvpx-vp9, add it to PATH, and restart PictEd."
             )
             return
 

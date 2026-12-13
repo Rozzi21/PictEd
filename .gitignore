@@ -16,6 +16,9 @@ build_deb/
 # Downloaded AI Models
 models/
 
+# Default local export
+/output.png
+
 # IDE / System
 .vscode/
 .idea/
