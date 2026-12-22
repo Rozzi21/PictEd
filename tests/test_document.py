@@ -178,6 +178,5 @@ class DocumentProtectionTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"existing video")
         self.assertEqual(list(self.directory.glob(".picted-*")), [])
 
-qdfasdfasdf
 if __name__ == "__main__":
     unittest.main()
